@@ -228,6 +228,20 @@ impl TestPg {
     fn pool(&self) -> &PgPool {
         self.store.pool()
     }
+
+    async fn migrate_through(&self, version: i64) {
+        let mut migrator = sqlx::migrate::Migrator::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+        )
+        .await
+        .unwrap();
+        migrator
+            .migrations
+            .to_mut()
+            .retain(|m| m.version <= version);
+        assert_eq!(migrator.iter().last().unwrap().version, version);
+        migrator.run(self.pool()).await.unwrap();
+    }
 }
 
 async fn wait_for_advisory_waiters(pool: &PgPool, minimum: i64) {
@@ -27555,7 +27569,8 @@ async fn forwarding_traffic_compatibility_preserves_legacy_bytes_and_unknown_int
     let Some(db) = TestPg::start_if_enabled().await else {
         return;
     };
-    db.store.migrate().await.unwrap();
+    // Reconstruct the legacy forwarding layout before migration 0010 adds a dependent view.
+    db.migrate_through(9).await;
     insert_minimal_fixture(db.pool()).await;
     let rule_id:i64=sqlx::query_scalar("INSERT INTO forwarding_rules(tenant_id,user_id,node_id,name,protocol,listen_port,target_host,target_port)
         VALUES('platform.acme','alice','n1','Legacy','tcp',20042,'1.1.1.1',443) RETURNING id").fetch_one(db.pool()).await.unwrap();
@@ -27587,6 +27602,7 @@ async fn forwarding_traffic_compatibility_preserves_legacy_bytes_and_unknown_int
         .replace("SET LOCAL ROLE :\"app_role\";", "SET LOCAL ROLE postgres;")
         .replace("\\i :schema_file", schema);
     sqlx::raw_sql(&script).execute(db.pool()).await.unwrap();
+    db.store.migrate().await.unwrap();
     let monthly = db
         .store
         .list_monthly_usage_summary(&system_admin())

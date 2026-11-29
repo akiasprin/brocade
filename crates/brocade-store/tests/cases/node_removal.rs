@@ -442,17 +442,7 @@ async fn node_removal_preserves_user_ledgers_and_cycle_reset_across_upgrade() {
     let Some(db) = TestPg::start_if_enabled().await else {
         return;
     };
-    use sqlx::migrate::MigrationSource;
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("migrations")
-        .resolve()
-        .await
-        .unwrap();
-    let mut previous = sqlx::migrate::Migrator::DEFAULT;
-    previous.migrations =
-        std::borrow::Cow::Owned(source.into_iter().filter(|m| m.version <= 9).collect());
-    assert_eq!(previous.iter().count(), 9);
-    previous.run(db.pool()).await.unwrap();
+    db.migrate_through(9).await;
     insert_minimal_fixture(db.pool()).await;
     let rule = forwarding_history(&db, "n1", "platform.acme", "alice").await;
     let today =
