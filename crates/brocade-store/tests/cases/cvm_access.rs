@@ -93,7 +93,7 @@ async fn cvm_new_migration_deletes_legacy_cvm_data_and_preserves_non_cvm_state()
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(last, 9);
+    assert_eq!(last, 10);
     let cvm_tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename FROM pg_tables
           WHERE schemaname='public' AND tablename LIKE 'cvm_%'

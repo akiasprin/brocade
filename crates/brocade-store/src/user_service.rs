@@ -92,7 +92,7 @@ pub async fn preview(
                 to_char(c.ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS ends_at,
                 user_service_state($4::timestamptz, $5::timestamptz, now()) AS service_state,
                 (SELECT coalesce(sum(s.uplink_bytes+s.downlink_bytes),0)::bigint FROM user_cycle_access_usage(u.tenant_id,u.id,c.starts_at,c.ends_at) s) AS access_used,
-                (SELECT coalesce(sum(s.uplink_bytes+s.downlink_bytes),0)::bigint FROM user_cycle_forwarding_usage(u.tenant_id,u.id,c.starts_at,c.ends_at) s) AS forwarding_used,
+                (SELECT coalesce(sum(s.uplink_bytes+s.downlink_bytes),0)::bigint FROM user_cycle_forwarding_usage_with_history(u.tenant_id,u.id,c.starts_at,c.ends_at) s) AS forwarding_used,
                 CASE u.traffic_accounting_mode WHEN 'double' THEN 2 ELSE 1 END AS multiplier
          FROM users u CROSS JOIN user_traffic_cycle($3, now()) c WHERE u.tenant_id=$1 AND u.id=$2",
     ).bind(tenant).bind(user).bind(i32::from(policy.traffic_reset_day))
@@ -272,13 +272,12 @@ pub async fn cycle_usage(pool: &PgPool, actor: &AdminContext) -> Result<UserCycl
         })
         .collect::<Result<Vec<_>>>()?;
     let rows = sqlx::query(
-        "SELECT u.tenant_id,u.id AS user_id,s.node_id,s.rule_id,r.name AS rule_name,
-            s.uplink_bytes,s.downlink_bytes,s.has_gap
+        "SELECT u.tenant_id,u.id AS user_id,s.node_id,s.rule_id,s.rule_name,
+            s.uplink_bytes,s.downlink_bytes,s.has_gap,s.removed
         FROM users u CROSS JOIN LATERAL user_traffic_cycle(u.traffic_reset_day,now()) c
-        CROSS JOIN LATERAL user_cycle_forwarding_usage(u.tenant_id,u.id,c.starts_at,c.ends_at) s
-        JOIN forwarding_rules r ON r.id=s.rule_id
+        CROSS JOIN LATERAL user_cycle_forwarding_usage_with_history(u.tenant_id,u.id,c.starts_at,c.ends_at) s
         WHERE ($1::text IS NULL OR u.tenant_id=$1 OR u.tenant_id LIKE $2 ESCAPE '\\')
-        ORDER BY u.tenant_id,u.id,s.node_id,s.rule_id",
+        ORDER BY u.tenant_id,u.id,s.removed,s.node_id,s.rule_id,s.rule_name",
     )
     .bind(scope)
     .bind(&pattern)
@@ -293,6 +292,7 @@ pub async fn cycle_usage(pool: &PgPool, actor: &AdminContext) -> Result<UserCycl
                 node_id: r.try_get("node_id")?,
                 rule_id: r.try_get("rule_id")?,
                 rule_name: r.try_get("rule_name")?,
+                removed: r.try_get("removed")?,
                 uplink_bytes: bytes(r, "uplink_bytes")?,
                 downlink_bytes: bytes(r, "downlink_bytes")?,
                 has_gap: r.try_get("has_gap")?,

@@ -1928,6 +1928,9 @@ pub struct UsageForwardingMonthlyRow {
     pub node_id: String,
     pub rule_id: i64,
     pub rule_name: String,
+    /// Historical usage detached from the live machine, even if its model ID is reused.
+    #[serde(default)]
+    pub removed: bool,
     pub uplink_bytes: u64,
     pub downlink_bytes: u64,
     pub has_gap: bool,

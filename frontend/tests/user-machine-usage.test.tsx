@@ -172,6 +172,25 @@ it('preserves totals without assigning legacy bytes to a fake hour and reports s
   await screen.findByRole('alert');
   expect(screen.getByRole('alert').textContent).toContain('上次读取的数据');
 });
+it('shows removed usage separately from unattributed usage without inventing hourly readings', async () => {
+  fetcher.mockResolvedValue(
+    data({
+      rows: [
+        row(),
+        row({ node_id: null, removed: true, expected: false, uplink_bytes: 1000, downlink_bytes: 2000, points: [] }),
+        row({ node_id: null, expected: false, uplink_bytes: 10, downlink_bytes: 20, points: [] }),
+      ],
+    }),
+  );
+  mount();
+  const archived = (await screen.findByText('已移出机器')).closest('.uxm-row')!;
+  expect(archived.querySelector('.uxm-num')?.textContent).toBe('3 KiB');
+  expect(screen.getByText('未按机器记录').closest('.uxm-row')).not.toBe(archived);
+  const cell = archived.querySelector('button')!;
+  expect(cell.getAttribute('aria-haspopup')).toBeNull();
+  expect(cell.getAttribute('aria-label')).toContain('无采集记录');
+});
+
 it('labels retained range data during loading and never reuses another user’s reading', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = mount('alice', client);

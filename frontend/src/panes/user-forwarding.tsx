@@ -574,9 +574,14 @@ export function UserForwardingCard({
     );
     const byRule = new Map<number, Traffic>();
     const byNode = new Map<string, Traffic>();
+    let removed = 0;
     for (const row of rows) {
       const down = row.downlink_bytes * accountingMultiplier;
       const up = row.uplink_bytes * accountingMultiplier;
+      if (row.removed) {
+        removed += down + up;
+        continue;
+      }
       const node = byNode.get(row.node_id) ?? { down: 0, up: 0 };
       byNode.set(row.node_id, { down: node.down + down, up: node.up + up });
       const current = byRule.get(row.rule_id) ?? { down: 0, up: 0 };
@@ -584,10 +589,11 @@ export function UserForwardingCard({
     }
     const live = new Set(rules.map(rule => rule.id));
     const deleted =
-      rows.filter(row => !live.has(row.rule_id)).reduce((sum, row) => sum + row.downlink_bytes + row.uplink_bytes, 0) *
-      accountingMultiplier;
+      rows
+        .filter(row => !row.removed && !live.has(row.rule_id))
+        .reduce((sum, row) => sum + row.downlink_bytes + row.uplink_bytes, 0) * accountingMultiplier;
     const period = cycle.data.periods?.find(p => p.tenant_id === user.tenant_id && p.user_id === user.id);
-    return { rows, byRule, byNode, deleted, end: period?.ends_at };
+    return { rows, byRule, byNode, deleted, removed, end: period?.ends_at };
   }, [accountingMultiplier, cycle.data, rules, user.tenant_id, user.id]);
   const cycleOf = (rule: ForwardingRule): Traffic | null =>
     cycleTraffic ? (cycleTraffic.byRule.get(rule.id) ?? { down: 0, up: 0 }) : null;
@@ -886,8 +892,12 @@ export function UserForwardingCard({
                 cycleReset={cycleReset}
                 servicePolicy={servicePolicy}
                 note={
-                  cycleTraffic && cycleTraffic.deleted > 0 ? (
-                    <span className="fwd-deleted">其中 {bytes(cycleTraffic.deleted)} 来自已删除的规则</span>
+                  cycleTraffic && (cycleTraffic.deleted > 0 || cycleTraffic.removed > 0) ? (
+                    <span className="fwd-deleted">
+                      {cycleTraffic.removed > 0 && <>其中 {bytes(cycleTraffic.removed)} 来自已移出机器</>}
+                      {cycleTraffic.removed > 0 && cycleTraffic.deleted > 0 && ' · '}
+                      {cycleTraffic.deleted > 0 && <>其中 {bytes(cycleTraffic.deleted)} 来自已删除的规则</>}
+                    </span>
                   ) : undefined
                 }
               >

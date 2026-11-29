@@ -1280,7 +1280,7 @@ async fn constant_app_speed_new_migration_preserves_restored_existing_database_a
             .await
             .unwrap()
             .pending_versions,
-        [4, 5, 6, 7, 8, 9]
+        [4, 5, 6, 7, 8, 9, 10]
     );
     sqlx::query("CREATE TABLE user_app_rate_limits(conflict TEXT)")
         .execute(db.pool())

@@ -154,6 +154,17 @@ test('drain timeout preserves individual keystrokes and validates empty input', 
   await expect(page).toHaveScreenshot('drain-timeout-30.png');
 });
 
+test('machine history separates removed and unattributed bytes', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto('/tests/fixtures/user-machine-preview.html?scene=removed&theme=light');
+  const card = page.getByRole('region', { name: '机器流量' });
+  await expect(card.getByText('已移出机器', { exact: true })).toBeVisible();
+  await card.getByRole('button', { name: '当月' }).click();
+  await expect(card.getByText('未按机器记录', { exact: true })).toBeVisible();
+  await expect(card.getByRole('button', { name: /已移出机器 · .* · 7\.00 GiB/ })).toHaveCount(1);
+  await expect(card).toHaveScreenshot('machine-removed-history-390.png');
+});
+
 for (const width of [390, 1440])
   test(`machine tooltip ${width}: last row flips above its anchor and escapes the card`, async ({ page }) => {
     await page.setViewportSize({ width, height: 568 });

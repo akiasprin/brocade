@@ -737,6 +737,17 @@ describe('用户转发入口', () => {
     expect(view.queryByRole('dialog')).toBeNull();
   });
 
+  it('已移出机器的流量计入用户合计，不计入重用同一编号的入口和规则', async () => {
+    serve({
+      [`GET ${BASE}/forwarding`]: () => overview([entry()], [rule()]),
+      'GET /usage/user-cycles': () => cycleUsage([usage(42, 3 * MiB, MiB), usage(42, 6 * MiB, 0, { removed: true })]),
+    });
+    const view = show();
+    await view.findByText('其中 6.0 MiB 来自已移出机器');
+    expect(view.container.querySelector('.user-usage-hero-value')?.textContent).toBe('10.0 MiB');
+    expect(view.container.querySelector('.fwd-cycle b')?.textContent).toBe('4.0 MiB');
+  });
+
   it('读数栏给出本期转发与已删除规则；IPv6 入口与目标不重复方括号', async () => {
     serve({
       [`GET ${BASE}/forwarding`]: () => overview([entry()], [rule()]),

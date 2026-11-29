@@ -22,6 +22,8 @@ const md = (at: number) => `${local(at).getUTCMonth() + 1}/${local(at).getUTCDat
 const hm = (at: number) =>
   `${String(local(at).getUTCHours()).padStart(2, '0')}:${String(local(at).getUTCMinutes()).padStart(2, '0')}`;
 const totalOf = (row: UserMachineUsageRow) => row.uplink_bytes + row.downlink_bytes;
+const rowKey = (row: UserMachineUsageRow) =>
+  row.node_id === null ? (row.removed ? 'historical:removed' : 'historical:unassigned') : `machine:${row.node_id}`;
 
 type Cell = {
   at: number;
@@ -40,7 +42,7 @@ export function machineCells(data: UserMachineUsage, row: UserMachineUsageRow, n
   const points = new Map(row.points.map(point => [point[0], point]));
   const historicalDays = new Set(
     data.rows
-      .find(item => item.node_id === null)
+      .find(item => item.node_id === null && !item.removed)
       ?.points.filter(point => point[1] + point[2] > 0)
       .map(point => point[0]) ?? [],
   );
@@ -52,7 +54,7 @@ export function machineCells(data: UserMachineUsage, row: UserMachineUsageRow, n
       down: 0,
       forwarding: 0,
       gap: false,
-      observed: row.node_id === null && data.period === 'month',
+      observed: row.node_id === null && !row.removed && data.period === 'month',
       future: at >= data.range_end_unix_secs,
       historical: row.node_id !== null && data.period === 'month' && historicalDays.has(at),
     };
@@ -182,7 +184,7 @@ export function UserMachineUsageCard({
     data?.period,
     data?.range_start_unix_secs,
     narrow,
-    shown.map(row => row.node_id),
+    shown.map(rowKey),
   ]);
   const selected = selection?.identity === identity ? selection : null;
   const allCells = data ? rows.map(row => machineCells(data, row, narrow)) : [];
@@ -205,7 +207,8 @@ export function UserMachineUsageCard({
   const week = data?.period === 'week' && !narrow;
   const step = (data?.bucket_secs ?? 3600) * (data?.period === 'week' && narrow ? 24 : 1);
   const label = (cell: Cell) => (step === 86400 ? md(cell.at) : `${md(cell.at)} ${hm(cell.at)}–${hm(cell.at + step)}`);
-  const name = (row: UserMachineUsageRow) => (row.node_id === null ? '未按机器记录' : nameOf(row.node_id));
+  const name = (row: UserMachineUsageRow) =>
+    row.removed ? '已移出机器' : row.node_id === null ? '未按机器记录' : nameOf(row.node_id);
   const selectedCell = selected ? (selected.row === -1 ? totals : cells[selected.row])?.[selected.index] : undefined;
   const selectedName = selected?.row === -1 ? '合计' : selected && shown[selected.row] ? name(shown[selected.row]) : '';
   const nowAt = data ? (data.range_end_unix_secs - data.range_start_unix_secs) / step : 0;
@@ -411,7 +414,7 @@ export function UserMachineUsageCard({
                 <span />
               </div>
               {shown.map((row, index) => (
-                <div key={row.node_id ?? 'unassigned'} className={`uxm-row${row.node_id === null ? ' unsplit' : ''}`}>
+                <div key={rowKey(row)} className={`uxm-row${row.node_id === null ? ' unsplit' : ''}`}>
                   <span className="uxm-who" title={name(row)}>
                     {row.node_id && countries(row.node_id) ? (
                       <span className="nd-idplate uxm-plate">
@@ -455,7 +458,10 @@ export function UserMachineUsageCard({
           {data && total > placed && (
             <p className="uxm-idle">其中 {bytes(total - placed)} 没有保留小时明细，仅计入合计，不分配到时间格。</p>
           )}
-          {rows.some(row => row.node_id === null) && (
+          {rows.some(row => row.removed) && (
+            <p className="uxm-idle">“已移出机器”仅保留日账本，仍计入合计，不计入其他机器的额度。</p>
+          )}
+          {rows.some(row => row.node_id === null && !row.removed) && (
             <p className="uxm-idle">“未按机器记录”保留上线前或明细保留期外的账本差额，无法追溯到入口机器。</p>
           )}
           {data && total > 0 && (

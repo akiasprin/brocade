@@ -436,6 +436,238 @@ async fn node_removal_cleans_accounting_references_and_preserves_other_machine_h
     }
 }
 
+#[tokio::test]
+#[ignore = "requires BROCADE_RUN_PG_TESTS=1 and PostgreSQL"]
+async fn node_removal_preserves_user_ledgers_and_cycle_reset_across_upgrade() {
+    let Some(db) = TestPg::start_if_enabled().await else {
+        return;
+    };
+    use sqlx::migrate::MigrationSource;
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations")
+        .resolve()
+        .await
+        .unwrap();
+    let mut previous = sqlx::migrate::Migrator::DEFAULT;
+    previous.migrations =
+        std::borrow::Cow::Owned(source.into_iter().filter(|m| m.version <= 9).collect());
+    assert_eq!(previous.iter().count(), 9);
+    previous.run(db.pool()).await.unwrap();
+    insert_minimal_fixture(db.pool()).await;
+    let rule = forwarding_history(&db, "n1", "platform.acme", "alice").await;
+    let today =
+        "(date_trunc('day',now() AT TIME ZONE 'Asia/Hong_Kong') AT TIME ZONE 'Asia/Hong_Kong')";
+    for table in ["usage_user_node_rollups", "forwarding_usage_rollups"] {
+        sqlx::query(&format!("UPDATE {table} SET period_start={today}"))
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query(&format!("INSERT INTO usage_rollups(tenant_id,user_id,app_id,period_start,period_end,uplink_bytes,downlink_bytes)
+        VALUES('platform.acme','alice','app-main',{today},{today}+interval '24 hours',10,27)"))
+        .execute(db.pool()).await.unwrap();
+
+    // The real forward migration must keep the day ledger and its un-attributed remainder.
+    db.store.migrate().await.unwrap();
+    let month_before = db
+        .store
+        .list_monthly_usage_summary(&system_admin())
+        .await
+        .unwrap();
+    assert_eq!(month_before.forwarding[0].downlink_bytes, 20);
+    let first = reset_alice_usage(&db, 1, None).await;
+    sqlx::query("UPDATE forwarding_usage_rollups SET uplink_bytes=uplink_bytes+5,downlink_bytes=downlink_bytes+8 WHERE rule_id=$1")
+        .bind(rule).execute(db.pool()).await.unwrap();
+    assert_eq!(alice_forwarding_used(&db).await, 13);
+
+    retire_for_removal(&db, "n1").await;
+    db.store
+        .remove_retired_nodes(
+            &system_admin(),
+            RemoveRetiredNodesRequest {
+                node_ids: vec!["n1".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_forwarding_used(&db).await, 13);
+
+    let cycle = db
+        .store
+        .list_user_cycle_usage(&system_admin())
+        .await
+        .unwrap();
+    assert_eq!(cycle.forwarding.len(), 1);
+    assert!(cycle.forwarding[0].removed);
+    assert_eq!(cycle.forwarding[0].rule_name, "test rule");
+    assert_eq!(
+        (
+            cycle.forwarding[0].uplink_bytes,
+            cycle.forwarding[0].downlink_bytes
+        ),
+        (5, 8)
+    );
+    let active_forwarding: i64 = sqlx::query_scalar("SELECT count(*) FROM user_cycle_forwarding_usage('platform.acme','alice','-infinity','infinity')")
+        .fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        active_forwarding, 0,
+        "archived history must stay outside machine quotas"
+    );
+    let month = db
+        .store
+        .list_monthly_usage_summary(&system_admin())
+        .await
+        .unwrap();
+    assert_eq!(month.views, month_before.views);
+    assert_eq!(month.forwarding.len(), 1);
+    assert!(month.forwarding[0].removed);
+    assert_eq!(
+        month.forwarding[0].uplink_bytes + month.forwarding[0].downlink_bytes,
+        43
+    );
+    assert_eq!(
+        month
+            .days
+            .iter()
+            .map(|d| d.uplink_bytes + d.downlink_bytes)
+            .sum::<u64>(),
+        80
+    );
+
+    use brocade_deployment::site_usage::SiteUsagePeriod;
+    for period in [SiteUsagePeriod::Month, SiteUsagePeriod::Day] {
+        let usage = db
+            .store
+            .user_machine_usage(&system_admin(), "platform.acme", "alice", period)
+            .await
+            .unwrap();
+        let archive = usage.rows.iter().find(|row| row.removed).unwrap();
+        let unknown = usage
+            .rows
+            .iter()
+            .find(|row| row.node_id.is_none() && !row.removed)
+            .unwrap();
+        assert!(archive.node_id.is_none());
+        assert!(!archive.expected);
+        assert_eq!(
+            (
+                archive.uplink_bytes,
+                archive.downlink_bytes,
+                archive.forwarding_bytes
+            ),
+            (25, 48, 43)
+        );
+        assert_eq!(
+            archive.points.len(),
+            usize::from(period == SiteUsagePeriod::Month)
+        );
+        assert_eq!(unknown.uplink_bytes + unknown.downlink_bytes, 7);
+    }
+    let site_usage = db
+        .store
+        .user_site_usage(
+            &system_admin(),
+            "platform.acme",
+            "alice",
+            SiteUsagePeriod::Month,
+        )
+        .await
+        .unwrap();
+    assert_eq!(site_usage.rows[0].site_id, "forwarding");
+    assert_eq!(
+        site_usage.rows[0].uplink_bytes + site_usage.rows[0].downlink_bytes,
+        43
+    );
+    assert_eq!(site_usage.series[0].points.len(), 1);
+
+    reset_alice_usage(&db, 2, Some(first)).await;
+    assert_eq!(alice_forwarding_used(&db).await, 0);
+    assert_eq!(
+        db.store
+            .list_monthly_usage_summary(&system_admin())
+            .await
+            .unwrap(),
+        month
+    );
+
+    sqlx::query("INSERT INTO nodes(id,tenant_id,name,public_ipv4,overlay_addr,wg_private_key,wg_public_key,wg_listen_port,dns_kind)
+        VALUES('n1','platform.acme','Replacement','replacement.example.net','10.66.0.1','replacement-private','replacement-public',51820,'system')")
+        .execute(db.pool()).await.unwrap();
+    let replacement_rule = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO forwarding_rules(tenant_id,user_id,node_id,name,protocol,listen_port,target_host,target_port)
+         VALUES('platform.acme','alice','n1','replacement rule','tcp',35000,'example.com',443) RETURNING id",
+    ).fetch_one(db.pool()).await.unwrap();
+    seed_rule_history(&db, "n1", "platform.acme", "alice", replacement_rule).await;
+    sqlx::query(&format!(
+        "UPDATE forwarding_usage_rollups SET period_start={today} WHERE rule_id=$1"
+    ))
+    .bind(replacement_rule)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(alice_forwarding_used(&db).await, 30);
+    let usage = db
+        .store
+        .user_machine_usage(
+            &system_admin(),
+            "platform.acme",
+            "alice",
+            SiteUsagePeriod::Month,
+        )
+        .await
+        .unwrap();
+    let replacement = usage
+        .rows
+        .iter()
+        .find(|row| row.node_id.as_deref() == Some("n1"))
+        .unwrap();
+    assert_eq!(replacement.forwarding_bytes, 30);
+    assert_eq!(
+        usage
+            .rows
+            .iter()
+            .find(|row| row.removed)
+            .unwrap()
+            .forwarding_bytes,
+        43
+    );
+}
+
+async fn alice_forwarding_used(db: &TestPg) -> i64 {
+    sqlx::query_scalar("SELECT user_traffic_usage('platform.acme','alice','forwarding')")
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+async fn reset_alice_usage(db: &TestPg, key: u8, previous: Option<i64>) -> i64 {
+    let cycle = db
+        .store
+        .list_user_cycle_usage(&system_admin())
+        .await
+        .unwrap();
+    let period = cycle
+        .periods
+        .iter()
+        .find(|period| period.tenant_id == "platform.acme" && period.user_id == "alice")
+        .unwrap();
+    db.store
+        .reset_user_cycle_usage(
+            &system_admin(),
+            "platform.acme",
+            "alice",
+            brocade_store::UserCycleResetRequest {
+                request_id: format!("{key:032x}"),
+                expected_reset_id: previous,
+                expected_period_start: period.starts_at.clone(),
+                expected_period_end: period.ends_at.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .reset_id
+}
+
 async fn removal_jobs(db: &TestPg, node: &str) -> Vec<(String, i32, Option<String>)> {
     sqlx::query_as(
         "SELECT status, attempts, last_error FROM jobs

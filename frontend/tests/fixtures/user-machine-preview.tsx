@@ -41,30 +41,48 @@ function usage(period: SiteUsagePeriod): UserMachineUsage {
   const { start, end } = bounds(period);
   const step = period === 'month' ? 86400 : 3600;
   const count = Math.ceil((now - start) / step);
-  const rows: UserMachineUsageRow[] = names.slice(0, scene === 'few' ? 3 : names.length).map((_, index) => {
-    const points: UserMachineUsageRow['points'] = Array.from({ length: count }, (_, slot) => {
-      const at = start + slot * step;
-      const gap = scene === 'gap' && index === 1 && at >= now - 4 * 3600;
-      const prior = scene === 'launch' && period === 'month' && slot < 10;
-      const amount =
-        scene === 'empty' || (scene !== 'dense' && index >= 8) || gap || prior
-          ? 0
-          : Math.round(((0.1 + ((slot * 7 + index * 13) % 17) / 10) * (step / 3600) * 1024 ** 3) / (index + 1) ** 1.6);
-      const up = Math.round(amount * 0.03);
-      return [at, up, amount - up, index === 2 ? Math.round(amount * 0.2) : 0, gap, !gap && !prior];
+  const rows: UserMachineUsageRow[] = names
+    .slice(0, scene === 'few' || scene === 'removed' ? 3 : names.length)
+    .map((_, index) => {
+      const points: UserMachineUsageRow['points'] = Array.from({ length: count }, (_, slot) => {
+        const at = start + slot * step;
+        const gap = scene === 'gap' && index === 1 && at >= now - 4 * 3600;
+        const prior = scene === 'launch' && period === 'month' && slot < 10;
+        const amount =
+          scene === 'empty' || (scene !== 'dense' && index >= 8) || gap || prior
+            ? 0
+            : Math.round(
+                ((0.1 + ((slot * 7 + index * 13) % 17) / 10) * (step / 3600) * 1024 ** 3) / (index + 1) ** 1.6,
+              );
+        const up = Math.round(amount * 0.03);
+        return [at, up, amount - up, index === 2 ? Math.round(amount * 0.2) : 0, gap, !gap && !prior];
+      });
+      return {
+        node_id: `m${index}`,
+        uplink_bytes: points.reduce((sum, p) => sum + p[1], 0),
+        downlink_bytes: points.reduce((sum, p) => sum + p[2], 0),
+        forwarding_bytes: points.reduce((sum, p) => sum + p[3], 0),
+        expected: true,
+        latest_report_unix_secs: scene === 'gap' && index === 1 ? now - 4 * 3600 : now - 30,
+        has_gap: scene === 'gap' && index === 1,
+        points,
+      };
     });
-    return {
-      node_id: `m${index}`,
-      uplink_bytes: points.reduce((sum, p) => sum + p[1], 0),
-      downlink_bytes: points.reduce((sum, p) => sum + p[2], 0),
-      forwarding_bytes: points.reduce((sum, p) => sum + p[3], 0),
-      expected: true,
-      latest_report_unix_secs: scene === 'gap' && index === 1 ? now - 4 * 3600 : now - 30,
-      has_gap: scene === 'gap' && index === 1,
-      points,
-    };
-  });
-  if (scene === 'launch' && period === 'month')
+  if (scene === 'removed') {
+    const gib = 1024 ** 3;
+    rows.push({
+      node_id: null,
+      removed: true,
+      uplink_bytes: gib,
+      downlink_bytes: 6 * gib,
+      forwarding_bytes: 2 * gib,
+      has_gap: false,
+      expected: false,
+      latest_report_unix_secs: null,
+      points: period === 'month' ? [[start + 86400, gib, 6 * gib, 2 * gib, false, true]] : [],
+    });
+  }
+  if ((scene === 'launch' || scene === 'removed') && period === 'month')
     rows.push({
       node_id: null,
       uplink_bytes: 10 * 1024 ** 3,

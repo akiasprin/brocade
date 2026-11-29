@@ -108,6 +108,11 @@ pub(crate) async fn remove_retired_nodes_tx(
     node_ids: &[String],
     note: &str,
 ) -> Result<RemoveRetiredNodesResult> {
+    // Serialize with recording before taking the node row locks. A report holding its own
+    // advisory lock may still need a node FK check to finish writing the rows we archive.
+    for node_id in node_ids {
+        crate::forwarding::lock_usage_reports_tx(tx, node_id).await?;
+    }
     let rows = sqlx::query(
         "SELECT n.id, n.retired_at IS NOT NULL AS retired, lifecycle.phase
            FROM nodes n
@@ -193,7 +198,9 @@ pub(crate) async fn remove_retired_nodes_tx(
         removed_chains.push(chain_id);
     }
 
-    remove_node_forwarding_tx(tx, node_ids).await?;
+    let accounting_revision = u64_to_i64(revision_id, "revision_id")?;
+    archive_node_access_usage_tx(tx, node_ids, accounting_revision).await?;
+    remove_node_forwarding_tx(tx, node_ids, accounting_revision).await?;
 
     // Capability/capacity reports are disposable node snapshots. Immutable CVM execution rows
     // retain the original node ID as detached historical text, while these live RESTRICT
@@ -212,9 +219,8 @@ pub(crate) async fn remove_retired_nodes_tx(
     // Model-release work and its convergence rows go first because both may point at usage
     // generations. Xray binary-release targets are intentionally different: their node_id is an
     // immutable audit snapshot and survives this deletion.
-    // Usage rows are accounting/history but the explicit "remove machine" action removes the
-    // machine's complete footprint; retaining them would keep RESTRICT references and make the
-    // visible removal lie about what is still stored.
+    // The daily user ledger has already been detached. Raw node telemetry, replay state and
+    // runtime projections can now leave with the machine without changing user accounting.
     sqlx::query("DELETE FROM deployment_targets WHERE node_id = ANY($1)")
         .bind(node_ids)
         .execute(&mut **tx)
@@ -236,10 +242,6 @@ pub(crate) async fn remove_retired_nodes_tx(
         .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM usage_node_rollups WHERE node_id = ANY($1)")
-        .bind(node_ids)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("DELETE FROM usage_user_node_rollups WHERE node_id = ANY($1)")
         .bind(node_ids)
         .execute(&mut **tx)
         .await?;
@@ -329,9 +331,63 @@ pub(crate) async fn remove_retired_nodes_tx(
     })
 }
 
+async fn archive_node_access_usage_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    node_ids: &[String],
+    revision: i64,
+) -> Result<()> {
+    sqlx::query(
+        "WITH removed AS (
+             DELETE FROM usage_user_node_rollups WHERE node_id = ANY($1)
+             RETURNING node_id,tenant_id,user_id,period_start,uplink_bytes,downlink_bytes,has_gap
+         ) INSERT INTO removed_access_usage_rollups (
+             removal_revision,node_id,tenant_id,user_id,period_start,uplink_bytes,downlink_bytes,has_gap
+         ) SELECT $2,node_id,tenant_id,user_id,period_start,uplink_bytes,downlink_bytes,has_gap
+           FROM removed WHERE uplink_bytes<>0 OR downlink_bytes<>0 OR has_gap",
+    )
+    .bind(node_ids)
+    .bind(revision)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn archive_node_forwarding_usage_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    node_ids: &[String],
+    revision: i64,
+) -> Result<()> {
+    // Reset shares the model lock with removal. Detach baseline keys too so an eventual new
+    // machine with the same ID cannot have its new bytes deducted against the old one's reset.
+    sqlx::query(
+        "WITH removed AS (
+             DELETE FROM forwarding_usage_rollups WHERE node_id = ANY($1)
+             RETURNING node_id,tenant_id,user_id,period_start,rule_id,uplink_bytes,downlink_bytes,has_gap
+         ), excluded AS (
+             DELETE FROM user_cycle_forwarding_baselines WHERE node_id = ANY($1)
+             RETURNING node_id,tenant_id,user_id,period_start,rule_id,uplink_bytes,downlink_bytes
+         ) INSERT INTO removed_forwarding_usage_rollups (
+             removal_revision,node_id,tenant_id,user_id,period_start,rule_id,rule_name,
+             uplink_bytes,downlink_bytes,has_gap,reset_id_at_removal,excluded_uplink_bytes,excluded_downlink_bytes
+         ) SELECT $2,s.node_id,s.tenant_id,s.user_id,s.period_start,s.rule_id,r.name,
+                  s.uplink_bytes,s.downlink_bytes,s.has_gap,state.reset_id,
+                  coalesce(b.uplink_bytes,0),coalesce(b.downlink_bytes,0)
+             FROM removed s JOIN forwarding_rules r ON r.id=s.rule_id
+             LEFT JOIN excluded b ON (b.node_id,b.tenant_id,b.user_id,b.period_start,b.rule_id)
+                                   = (s.node_id,s.tenant_id,s.user_id,s.period_start,s.rule_id)
+             LEFT JOIN user_cycle_reset_state state ON (state.tenant_id,state.user_id)=(s.tenant_id,s.user_id)",
+    )
+    .bind(node_ids)
+    .bind(revision)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn remove_node_forwarding_tx(
     tx: &mut Transaction<'_, Postgres>,
     node_ids: &[String],
+    revision: i64,
 ) -> Result<()> {
     // A rule can move independently of the model revision. Lock its identity before deleting
     // node-scoped accounting so a concurrent move cannot change which history must survive.
@@ -339,11 +395,11 @@ async fn remove_node_forwarding_tx(
         .bind(node_ids)
         .fetch_all(&mut **tx)
         .await?;
+    archive_node_forwarding_usage_tx(tx, node_ids, revision).await?;
     for statement in [
         "DELETE FROM forwarding_usage_report_receipts WHERE node_id = ANY($1)",
         "DELETE FROM forwarding_usage_counter_heads WHERE node_id = ANY($1)",
         "DELETE FROM forwarding_usage_samples WHERE node_id = ANY($1)",
-        "DELETE FROM forwarding_usage_rollups WHERE node_id = ANY($1)",
         "DELETE FROM forwarding_usage_windows WHERE node_id = ANY($1)",
         "DELETE FROM forwarding_rule_nodes WHERE node_id = ANY($1)",
     ] {

@@ -1180,6 +1180,17 @@ pub(crate) async fn prune_usage_samples_hours(
     Ok(samples + windows)
 }
 
+pub(crate) async fn lock_usage_reports_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    node_id: &str,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1179603505))")
+        .bind(node_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn record_usage(
     pool: &PgPool,
     node_id: &str,
@@ -1221,10 +1232,7 @@ pub async fn record_usage(
     let mut tx = pool.begin().await?;
     // Serialize first heads as well as existing ones; an old delayed report must never lower a
     // head and make the next sample charge the same bytes again.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1179603505))")
-        .bind(node_id)
-        .execute(&mut *tx)
-        .await?;
+    lock_usage_reports_tx(&mut tx, node_id).await?;
     let clock_valid: bool =
         sqlx::query_scalar("SELECT $1::bigint <= extract(epoch FROM now())::bigint+600")
             .bind(request.read_at_unix_secs)

@@ -2420,13 +2420,14 @@ pub async fn list_monthly_usage_summary_for_offset(
         .collect::<Result<Vec<_>>>()?;
 
     let forwarding_rows = sqlx::query(
-        "SELECT s.tenant_id,s.user_id,s.node_id,s.rule_id,r.name AS rule_name,
+        "SELECT s.tenant_id,s.user_id,s.node_id,s.rule_id,s.rule_name,s.removed,
                 sum(s.uplink_bytes)::bigint AS uplink_bytes,sum(s.downlink_bytes)::bigint AS downlink_bytes,
                 bool_or(s.has_gap) AS has_gap
-         FROM forwarding_usage_rollups s JOIN forwarding_rules r ON r.id=s.rule_id
+         FROM user_forwarding_ledger s
          WHERE s.period_start >= $1::timestamptz AND s.period_start < $2::timestamptz
            AND ($3::text IS NULL OR s.tenant_id=$3 OR s.tenant_id LIKE $4 ESCAPE '\\')
-         GROUP BY s.tenant_id,s.user_id,s.node_id,s.rule_id,r.name ORDER BY s.tenant_id,s.user_id,s.node_id,s.rule_id",
+         GROUP BY s.tenant_id,s.user_id,s.node_id,s.rule_id,s.rule_name,s.removed
+         ORDER BY s.tenant_id,s.user_id,s.removed,s.node_id,s.rule_id,s.rule_name",
     ).bind(&inst_start).bind(&inst_end).bind(tenant_scope).bind(&tenant_pattern).fetch_all(&mut *tx).await?;
     let forwarding = forwarding_rows
         .iter()
@@ -2437,6 +2438,7 @@ pub async fn list_monthly_usage_summary_for_offset(
                 node_id: row.try_get("node_id")?,
                 rule_id: row.try_get("rule_id")?,
                 rule_name: row.try_get("rule_name")?,
+                removed: row.try_get("removed")?,
                 uplink_bytes: i64_to_u64("uplink_bytes", row.try_get("uplink_bytes")?)?,
                 downlink_bytes: i64_to_u64("downlink_bytes", row.try_get("downlink_bytes")?)?,
                 has_gap: row.try_get("has_gap")?,
@@ -2457,7 +2459,7 @@ pub async fn list_monthly_usage_summary_for_offset(
          FROM (
              SELECT period_start,tenant_id,uplink_bytes,downlink_bytes,has_gap FROM usage_rollups
              UNION ALL
-             SELECT period_start,tenant_id,uplink_bytes,downlink_bytes,has_gap FROM forwarding_usage_rollups
+             SELECT period_start,tenant_id,uplink_bytes,downlink_bytes,has_gap FROM user_forwarding_ledger
          ) s
          WHERE s.period_start >= $1::timestamptz
            AND s.period_start < $2::timestamptz

@@ -319,7 +319,7 @@ pub(crate) async fn query(
     // Historical ownership survives rule deletion, revocation and moves between machines.
     let (forwarding_up, forwarding_down): (i64, i64) = sqlx::query_as(
         "SELECT coalesce(sum(uplink_bytes),0)::bigint,coalesce(sum(downlink_bytes),0)::bigint
-           FROM forwarding_usage_rollups WHERE tenant_id=$1 AND user_id=$2
+           FROM user_forwarding_ledger WHERE tenant_id=$1 AND user_id=$2
             AND period_start>=to_timestamp($3::bigint) AND period_start<to_timestamp($4::bigint)",
     )
     .bind(tenant_id)
@@ -367,7 +367,10 @@ async fn forwarding_series_tx(
     // All identifiers/expressions are private constants; scope and time values remain binds.
     let (table, time, slot) = if period == SiteUsagePeriod::Month {
         (
-            "forwarding_usage_rollups",
+            match &scope {
+                ForwardingScope::User { .. } => "user_forwarding_ledger",
+                ForwardingScope::Node { .. } => "forwarding_usage_rollups",
+            },
             "period_start",
             "extract(epoch FROM period_start)::bigint",
         )

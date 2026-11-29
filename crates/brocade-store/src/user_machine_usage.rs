@@ -22,8 +22,10 @@ pub struct UserMachineUsage {
 
 #[derive(Debug, Default, Serialize)]
 pub struct UserMachineUsageRow {
-    /// None is the ledger remainder for which retained data cannot establish a machine.
+    /// None denotes a historical category, not a live machine ID.
     pub node_id: Option<String>,
+    /// Distinguishes detached accounting facts from older usage with unknown attribution.
+    pub removed: bool,
     pub uplink_bytes: u64,
     pub downlink_bytes: u64,
     pub forwarding_bytes: u64,
@@ -255,11 +257,45 @@ pub(crate) async fn query(
         }
         entry.points = points.into_values().collect();
     }
+    let archived = sqlx::query("WITH daily AS (
+        SELECT period_start,uplink_bytes AS up,downlink_bytes AS down,0::bigint AS forwarding,has_gap
+          FROM removed_access_usage_rollups WHERE tenant_id=$1 AND user_id=$2
+        UNION ALL
+        SELECT period_start,uplink_bytes,downlink_bytes,uplink_bytes+downlink_bytes,has_gap
+          FROM removed_forwarding_usage_rollups WHERE tenant_id=$1 AND user_id=$2
+        ) SELECT extract(epoch FROM period_start)::bigint AS bucket,sum(up)::bigint AS up,
+            sum(down)::bigint AS down,sum(forwarding)::bigint AS forwarding,bool_or(has_gap) AS gap
+        FROM daily WHERE period_start>=to_timestamp($3) AND period_start<=to_timestamp($4)
+        GROUP BY period_start ORDER BY period_start")
+        .bind(tenant).bind(user).bind(bounds.start as f64).bind(bounds.now as f64).fetch_all(&mut *tx).await?;
+    let mut removed = UserMachineUsageRow {
+        removed: true,
+        ..Default::default()
+    };
+    for row in archived {
+        let up = bytes(row.try_get("up")?)?;
+        let down = bytes(row.try_get("down")?)?;
+        let forwarding = bytes(row.try_get("forwarding")?)?;
+        let gap = row.try_get("gap")?;
+        removed.uplink_bytes += up;
+        removed.downlink_bytes += down;
+        removed.forwarding_bytes += forwarding;
+        removed.has_gap |= gap;
+        if period == SiteUsagePeriod::Month {
+            removed
+                .points
+                .push((row.try_get("bucket")?, up, down, forwarding, gap, true));
+        }
+    }
+
     // Compare daily facts, never spread a legacy monthly remainder across machines or hours.
     let remainder = sqlx::query("WITH ledger AS (
         SELECT period_start,sum(uplink_bytes)::bigint AS up,sum(downlink_bytes)::bigint AS down FROM usage_rollups WHERE tenant_id=$1 AND user_id=$2 AND period_start>=to_timestamp($3) AND period_start<=to_timestamp($4) GROUP BY period_start
+        ), attribution AS (
+        SELECT period_start,uplink_bytes,downlink_bytes FROM usage_user_node_rollups WHERE tenant_id=$1 AND user_id=$2
+        UNION ALL SELECT period_start,uplink_bytes,downlink_bytes FROM removed_access_usage_rollups WHERE tenant_id=$1 AND user_id=$2
         ), known AS (
-        SELECT period_start,sum(uplink_bytes)::bigint AS up,sum(downlink_bytes)::bigint AS down FROM usage_user_node_rollups WHERE tenant_id=$1 AND user_id=$2 AND period_start>=to_timestamp($3) AND period_start<=to_timestamp($4) GROUP BY period_start
+        SELECT period_start,sum(uplink_bytes)::bigint AS up,sum(downlink_bytes)::bigint AS down FROM attribution WHERE period_start>=to_timestamp($3) AND period_start<=to_timestamp($4) GROUP BY period_start
         ) SELECT extract(epoch FROM l.period_start)::bigint AS bucket,l.up-coalesce(k.up,0) AS up,l.down-coalesce(k.down,0) AS down FROM ledger l LEFT JOIN known k USING(period_start) ORDER BY l.period_start")
         .bind(tenant).bind(user).bind(bounds.start as f64).bind(bounds.now as f64).fetch_all(&mut *tx).await?;
     let mut unassigned = UserMachineUsageRow::default();
@@ -289,6 +325,9 @@ pub(crate) async fn query(
             .cmp(&(a.uplink_bytes + a.downlink_bytes))
             .then_with(|| a.node_id.cmp(&b.node_id))
     });
+    if removed.uplink_bytes + removed.downlink_bytes > 0 || removed.has_gap {
+        rows.push(removed);
+    }
     if unassigned.uplink_bytes + unassigned.downlink_bytes > 0 {
         rows.push(unassigned);
     }

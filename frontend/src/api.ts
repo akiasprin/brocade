@@ -3584,6 +3584,7 @@ export interface UsageForwardingMonthlyRow {
   node_id: string;
   rule_id: number;
   rule_name: string;
+  removed?: boolean;
   uplink_bytes: number;
   downlink_bytes: number;
   has_gap: boolean;
@@ -3720,6 +3721,7 @@ const userPath = (tenantId: string, userId: string) =>
 
 export interface UserMachineUsageRow {
   node_id: string | null;
+  removed?: boolean;
   uplink_bytes: number;
   downlink_bytes: number;
   forwarding_bytes: number;
